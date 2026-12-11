@@ -1,4 +1,4 @@
-name: Check compact DESCRIBE in chDB
+name: Verify chDB and server metadata queries
 on:
   push:
     branches: [verify/chdb-1442-dec11]
@@ -7,29 +7,41 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.11
+        env:
+          CLICKHOUSE_SKIP_USER_SETUP: '1'
+        ports: ['8123:8123']
+        options: --health-cmd "wget -q -O- http://localhost:8123/ping" --health-interval 5s --health-timeout 3s --health-retries 30
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mayuriphad/clickhouse-connect
           ref: fbea6a798d0da6f1c7546d46eb2d39fafabb622a
+          path: source
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install ".[chdb]"
-        env:
-          CLICKHOUSE_CONNECT_SKIP_CYTHON: "1"
-      - name: Insert with per-call options and inferred columns
+      - working-directory: source
         run: |
-          python - <<'PY'
-          import clickhouse_connect
-          from importlib.metadata import version
-          print("chDB", version("chdb"))
-          with clickhouse_connect.get_client(dsn="chdb://memory") as client:
-              client.command("CREATE TABLE metrics (value UInt32, computed UInt32 MATERIALIZED value + 1) ENGINE=Memory")
-              for value, settings in enumerate([{}, {"max_threads": 1}, {"describe_compact_output": 1}], start=1):
-                  print("inserting", value, settings, flush=True)
-                  client.insert("metrics", [[value]], settings=settings)
-              assert client.query("SELECT * APPLY(toUInt32) FROM metrics ORDER BY value").result_rows == [(1,), (2,), (3,)]
-              assert client.query("SELECT computed FROM metrics ORDER BY value").result_rows == [(2,), (3,), (4,)]
-          PY
+          git apply ../patch.diff
+          python -m pip install uv
+          uv pip install --system -r tests/test_requirements.txt -e '.[chdb,sqlalchemy]'
+      - name: Exercise the embedded database and both orchestration paths
+        working-directory: source
+        run: python -m pytest -n 0 -q tests/unit_tests/test_driver/test_chdb.py tests/unit_tests/test_backend_orchestration.py tests/unit_tests/test_sqlalchemy/test_query_formats.py
+      - name: Exercise compact inserts and reflection with ClickHouse Server
+        working-directory: source
+        run: python -m pytest -n 0 -q tests/integration_tests/test_inserts.py tests/integration_tests/test_sqlalchemy/test_reflect.py -k 'compact_describe or readonly_reflection'
+      - name: Static checks
+        working-directory: source
+        run: |
+          python -m ruff check clickhouse_connect/driver/_backend/orchestration.py clickhouse_connect/cc_sqlalchemy/inspector.py tests/unit_tests/test_backend_orchestration.py tests/unit_tests/test_driver/test_chdb.py
+          python -m ruff format --check clickhouse_connect/driver/_backend/orchestration.py clickhouse_connect/cc_sqlalchemy/inspector.py tests/unit_tests/test_backend_orchestration.py tests/unit_tests/test_driver/test_chdb.py
+          python -m mypy clickhouse_connect/driver/_backend/orchestration.py clickhouse_connect/cc_sqlalchemy/inspector.py

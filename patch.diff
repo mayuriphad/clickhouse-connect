@@ -1,0 +1,77 @@
+diff --git a/clickhouse_connect/cc_sqlalchemy/inspector.py b/clickhouse_connect/cc_sqlalchemy/inspector.py
+index de8942e9abcd717c7b4f0dbaba8d5f46a2017b1c..ed3479b933835f59a888b1ca6d70d0a308c1e21b 100644
+--- a/clickhouse_connect/cc_sqlalchemy/inspector.py
++++ b/clickhouse_connect/cc_sqlalchemy/inspector.py
+@@ -290,7 +290,8 @@ def get_columns(connection, table_name: str, schema: str | None = None) -> list[
+         if "default_type" not in result_set.keys():
+             # A compact result lacks the metadata for reflection. Leave ordinary reads alone for readonly profiles.
+             result_set.close()
+-            result_set = connection.execute(with_internal_query_formats(text(f"{describe} SETTINGS describe_compact_output = 0")))
++            statement = text(describe).execution_options(settings={"describe_compact_output": 0})
++            result_set = connection.execute(with_internal_query_formats(statement))
+     except DBAPIError as ex:
+         if (
+             table_metadata.engine == "View"
+diff --git a/clickhouse_connect/driver/_backend/orchestration.py b/clickhouse_connect/driver/_backend/orchestration.py
+index e206c70581eec16d0432d74aab111474085def05..3e1c37150645929e1fe45129931c6aadfd26d94f 100644
+--- a/clickhouse_connect/driver/_backend/orchestration.py
++++ b/clickhouse_connect/driver/_backend/orchestration.py
+@@ -180,8 +180,8 @@ def insert_context_sequence(
+     column_defs: list[ColumnDef] = []
+     if column_types is None and column_type_names is None:
+         # An empty query_id overrides client defaults and tells the server to generate a new ID.
+-        describe_settings = {**(settings or {}), "query_id": ""}
+-        describe_result = yield QueryOp(f"DESCRIBE TABLE {full_table} SETTINGS describe_compact_output = 0", settings=describe_settings)
++        describe_settings = {**(settings or {}), "query_id": "", "describe_compact_output": 0}
++        describe_result = yield QueryOp(f"DESCRIBE TABLE {full_table}", settings=describe_settings)
+         column_defs = [
+             ColumnDef(**row)
+             for row in _named_rows(describe_result, "DESCRIBE TABLE")
+diff --git a/tests/unit_tests/test_backend_orchestration.py b/tests/unit_tests/test_backend_orchestration.py
+index 2c6cc16d90b8e55ed889d6279acea0d8f64e4fd3..b38e910797b3d46e696468b6590f37b09f550a4a 100644
+--- a/tests/unit_tests/test_backend_orchestration.py
++++ b/tests/unit_tests/test_backend_orchestration.py
+@@ -245,7 +245,7 @@ def test_insert_context_sequence_describes_table_identically(column_names):
+     assert (
+         sync_backend.operations
+         == async_backend.operations
+-        == [QueryOp("DESCRIBE TABLE `target_table` SETTINGS describe_compact_output = 0", settings={"query_id": ""})]
++        == [QueryOp("DESCRIBE TABLE `target_table`", settings={"query_id": "", "describe_compact_output": 0})]
+     )
+     for context in (sync_context, async_context):
+         assert context.table == "`target_table`"
+@@ -308,6 +308,7 @@ def test_public_insert_fresh_schema(monkeypatch, client_class, method, input_kin
+         ({}, {"query_id": ""}),
+         ({"max_threads": 13}, {"max_threads": 13, "query_id": ""}),
+         ({"query_id": "insert_1", "max_threads": 13}, {"max_threads": 13, "query_id": ""}),
++        ({"describe_compact_output": 1, "max_threads": 2}, {"max_threads": 2, "query_id": ""}),
+     ],
+ )
+ def test_insert_context_sequence_resets_query_id_for_describe(settings, describe_settings):
+@@ -318,7 +319,7 @@ def test_insert_context_sequence_resets_query_id_for_describe(settings, describe
+     sync_context = run_sync(insert_context_sequence("target_table", settings=settings), sync_backend.execute)
+     async_context = run_in_new_loop(run_async(insert_context_sequence("target_table", settings=settings), async_backend.execute))
+ 
+-    expected = [QueryOp("DESCRIBE TABLE `target_table` SETTINGS describe_compact_output = 0", settings=describe_settings)]
++    expected = [QueryOp("DESCRIBE TABLE `target_table`", settings={**describe_settings, "describe_compact_output": 0})]
+     assert sync_backend.operations == async_backend.operations == expected
+     for context in (sync_context, async_context):
+         assert context.settings == (original_settings or {})
+diff --git a/tests/unit_tests/test_driver/test_chdb.py b/tests/unit_tests/test_driver/test_chdb.py
+index 899505133530f5795904e35fc5b936ef390df51b..e984c9d0b84bd943ef447a73a1bbaecd7235b08a 100644
+--- a/tests/unit_tests/test_driver/test_chdb.py
++++ b/tests/unit_tests/test_driver/test_chdb.py
+@@ -491,6 +491,13 @@ class TestChdbCommand:
+ 
+ 
+ class TestChdbInsert:
++    def test_inferred_columns_with_query_settings(self, client):
++        client.command("CREATE TABLE ins_metadata (value UInt32, computed UInt32 MATERIALIZED value + 1) ENGINE=Memory")
++        settings = {"max_threads": 1, "describe_compact_output": 1}
++        client.insert("ins_metadata", [[7]], settings=settings)
++        assert client.query("SELECT value, computed FROM ins_metadata").result_rows == [(7, 8)]
++        assert client.query("DESCRIBE TABLE ins_metadata", settings=settings).column_names == ("name", "type")
++
+     def test_insert_and_read(self, client):
+         client.command("CREATE TABLE ins_basic (a UInt32, b String) ENGINE MergeTree ORDER BY a")
+         summary = client.insert("ins_basic", [[1, "x"], [2, "y"]], column_names=["a", "b"])
